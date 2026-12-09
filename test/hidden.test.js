@@ -351,3 +351,56 @@ test('Postgres migration: RLS, CAS conflicts, atomic claims and service-only acc
   assert.deepEqual((await db.query('SELECT hd_read($1) AS r',[a])).rows[0].r.state.seen,['MACHUPICCHU']);
  }finally{await db.close();}
 });
+test('Updraft: Upstash Redis failover keeps serverless flights working when Supabase is unconfigured or offline',async()=>{
+ const kv=new Map(),redisEnv={VERCEL:'1',UPSTASH_REDIS_REST_URL:'https://redis.test',UPSTASH_REDIS_REST_TOKEN:'tok'};
+ const evalHash=(cmd,args)=>{
+  if(cmd==='DEL')return args.filter(k=>kv.delete(k)).length;
+  const [script,numKeys,...rest]=args,n=Number(numKeys),keys=rest.slice(0,n),argv=rest.slice(n);
+  if(script.includes('HMGET')){
+   if(!kv.has(keys[0]))kv.set(keys[0],{rev:'0',state:argv[0],claim:''});
+   const e=kv.get(keys[0]);return [e.rev,e.state];
+  }
+  if(script.includes('KEYS[2]')){
+   const g=kv.get(keys[0]),a=kv.get(keys[1]);
+   if(!g||!a||Number(g.rev)!==Number(argv[0])||Number(a.rev)!==Number(argv[1])||g.claim)return 0;
+   kv.set(keys[1],{...a,rev:String(Number(a.rev)+1),state:argv[2]});
+   kv.set(keys[0],{rev:String(Number(g.rev)+1),state:argv[3],claim:argv[4]});
+   return 1;
+  }
+  const e=kv.get(keys[0]);if(!e||Number(e.rev)!==Number(argv[0])||e.claim)return 0;
+  kv.set(keys[0],{...e,rev:String(Number(e.rev)+1),state:argv[1]});return 1;
+ };
+ let redisDown=false;
+ const fetchImpl=async(_,opts)=>{if(redisDown)throw new Error('redis down');const [cmd,...args]=JSON.parse(opts.body);return new Response(JSON.stringify({result:evalHash(cmd,args)}),{status:200,headers:{'Content-Type':'application/json'}});};
+ // 1. Works with Redis alone (Supabase unconfigured).
+ const noSupa=createHiddenService({store:createHiddenStore({env:redisEnv,database:{configured:()=>false},fetchImpl}),database:{configured:()=>false,verifyUser:async()=>{throw Object.assign(new Error('offline'),{status:503});}},now:()=>now,choose:()=>0});
+ const cookies=[];const req={headers:{},serverless:true},res={setHeader(_,v){cookies.push(v.split(';')[0]);}};
+ const s1=await noSupa('/api/hidden/start',req,res,{requestId:randomUUID()});
+ assert.equal(s1.storage,'cloud');assert.equal(s1.run.status,'active');assert.equal(cookies.length,1);
+ req.headers.cookie=cookies[0];
+ const m1=await noSupa('/api/hidden/move',req,res,{runId:s1.run.id,revision:0,requestId:randomUUID(),action:'answer',prompt:'fruit',value:'Papaya'});
+ assert.equal(m1.run.phase,'probe');
+ // 2. Supabase outage (503 + slow DNS/auth failure) trips circuit breaker and fails over to Redis without blocking practice.
+ let supaCalls=0,clock=now;
+ const failingDb={configured:()=>true,verifyUser:async t=>{if(t==='bad')throw Object.assign(new Error('Invalid'),{status:401});throw Object.assign(new Error('Account service is temporarily unavailable.'),{status:503});},request:async()=>{supaCalls++;throw Object.assign(new Error('Account service is temporarily unavailable.'),{status:503});}};
+ const store=createHiddenStore({env:redisEnv,database:failingDb,fetchImpl,now:()=>clock});
+ const svc=createHiddenService({store,database:failingDb,now:()=>clock,choose:()=>0});
+ const cachedTokenReq={headers:{cookie:cookies[0],'x-account-token':'stale-token'},serverless:true};
+ const m2=await svc('/api/hidden/move',cachedTokenReq,res,{runId:s1.run.id,revision:1,requestId:randomUUID(),action:'probe',value:'P'});
+ assert.equal(m2.run.mask,'_____ P_____');assert.equal(supaCalls,1);
+ // Circuit breaker skips dead Supabase for 60s so subsequent moves stay instant.
+ const m3=await svc('/api/hidden/move',cachedTokenReq,res,{runId:s1.run.id,revision:2,requestId:randomUUID(),action:'solve',value:puzzles[0].answer});
+ assert.equal(m3.run.status,'solved');assert.equal(supaCalls,1);
+ // Invalid 401 tokens and daily flights on outage still reject properly.
+ await assert.rejects(svc('/api/hidden/state',{headers:{cookie:cookies[0],'x-account-token':'bad'},serverless:true},res,{}),{status:401});
+ await assert.rejects(svc('/api/hidden/start',{headers:{cookie:cookies[0],'x-account-token':'stale-token'},serverless:true},res,{mode:'daily',requestId:randomUUID()}),{status:503});
+ // Redis guest->account claim also works atomically.
+ assert.equal(await store.cas('g:'+'c'.repeat(64),0,emptyPlayer()),false);
+ const gKey='g:'+'c'.repeat(64),aKey='a:11111111-1111-4111-8111-111111111111';
+ await store.read(gKey);const gState=emptyPlayer();gState.seen=['MACHUPICCHU'];await store.cas(gKey,0,gState);
+ await store.read(aKey);assert.equal(await store.claim(gKey,aKey,1,0,gState),true);
+ assert.equal((await store.read(aKey)).state.seen[0],'MACHUPICCHU');assert.equal((await store.read(gKey)).state.claim,aKey);
+ // Both down fails closed.
+ redisDown=true;clock+=65000;
+ await assert.rejects(svc('/api/hidden/state',{headers:{cookie:'hd_guest='+'9'.repeat(64)},serverless:true},res,{}),/database/);
+});

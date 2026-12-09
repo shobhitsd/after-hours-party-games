@@ -19,8 +19,11 @@ const plural=(n,word)=>`${n} ${word}${n===1?'':/(s|ch)$/.test(word)?'es':'s'}`;
 try{const saved=sessionStorage.getItem('hd-view');if(saved==='tutorial'){tutorial=restoreTutorial(sessionStorage.getItem('updraft-tutorial'));inTutorial=Boolean(tutorial);inGame=inTutorial;}else if(['daily','practice'].includes(saved)){mode=saved;inGame=true;}}catch{}
 
 async function api(route,body={}){
- await ensureAccount();const response=await fetch('/api/hidden/'+route,{method:'POST',headers:{'Content-Type':'application/json',...accountHeaders()},body:JSON.stringify({mode,...body}),signal:AbortSignal.timeout(15000)});
- const result=await response.json();if(!response.ok)throw Object.assign(new Error(result.error||'Could not save this move. Please retry.'),{status:response.status,code:result.code,suggestion:result.suggestion});return result;
+ if(mode==='daily'||accountHeaders()['X-Account-Token']){
+  try{await ensureAccount();}catch(e){if(mode==='daily')throw e;}
+ }
+ const response=await fetch('/api/hidden/'+route,{method:'POST',headers:{'Content-Type':'application/json',...accountHeaders()},body:JSON.stringify({mode,...body}),signal:AbortSignal.timeout(15000)});
+ const result=await response.json().catch(()=>({}));if(!response.ok)throw Object.assign(new Error(result.error||'Could not save this move. Please retry.'),{status:response.status,code:result.code,suggestion:result.suggestion});return result;
 }
 
 // ---- Quick-answer window: the server decides the bonus; this only shows its clock. ----

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {readFile,readdir} from 'node:fs/promises';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {resolvePublicOrigin} from '../lib/origin.js';
+const execFileAsync=promisify(execFile);
 
 test('Optional origin configuration cannot crash startup',()=>{
  assert.equal(resolvePublicOrigin({PUBLIC_ORIGIN:'after-hours-party-games.vercel.app'}),'https://after-hours-party-games.vercel.app');
@@ -31,4 +33,48 @@ test('Packaged Vercel function boots, preserves rewritten routes and refuses vol
   const create=await fetch(base+'/api/index?__route=create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Host',game:'packed'})});assert.equal(create.status,503);assert.match((await create.json()).error,/Upstash/);
   const solo=await fetch(base+'/api/index?__route=hidden/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({requestId:'deployment-test-start'})});assert.equal(solo.status,503);assert.match((await solo.json()).error,/database/);
  }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+});
+
+test('Packaged Vercel function runs full Updraft flight on Upstash Redis even when Supabase is dead',async()=>{
+ const kv=new Map();
+ const evalRedis=body=>{
+  const [cmd,...args]=JSON.parse(body);
+  if(cmd==='EVAL'){
+   const [script,numKeys,...rest]=args,n=Number(numKeys),keys=rest.slice(0,n),argv=rest.slice(n);
+   if(script.includes('INCR')){const v=(kv.get(keys[0])||0)+1;kv.set(keys[0],v);return v;}
+   if(script.includes('HMGET')){if(!kv.has(keys[0]))kv.set(keys[0],{rev:'0',state:argv[0],claim:''});const e=kv.get(keys[0]);return [e.rev,e.state];}
+   const e=kv.get(keys[0]);if(!e||Number(e.rev)!==Number(argv[0])||e.claim)return 0;kv.set(keys[0],{...e,rev:String(Number(e.rev)+1),state:argv[1]});return 1;
+  }
+  return null;
+ };
+ const redisServer=http.createServer((req,res)=>{let raw='';req.on('data',c=>raw+=c);req.on('end',()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({result:evalRedis(raw)}));});});
+ await new Promise(resolve=>redisServer.listen(0,'127.0.0.1',resolve));
+ const redisUrl='http://127.0.0.1:'+redisServer.address().port;
+ const script=`
+  import http from 'node:http';
+  import handler from './.vercel/output/functions/api/index.func/api/index.js';
+  const server = http.createServer(handler);
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  try {
+   const s0 = await fetch(base + '/api/index?__route=hidden/state', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+   if (s0.status !== 200) throw new Error('state status ' + s0.status + ' ' + await s0.text());
+   const cookie = s0.headers.get('set-cookie').split(';')[0];
+   const s1 = await fetch(base + '/api/index?__route=hidden/start', { method:'POST', headers:{'Content-Type':'application/json', cookie}, body:JSON.stringify({requestId:'vercel-redis-start-1'}) });
+   if (s1.status !== 200) throw new Error('start status ' + s1.status + ' ' + await s1.text());
+   const start = await s1.json();
+   const s2 = await fetch(base + '/api/index?__route=hidden/move', { method:'POST', headers:{'Content-Type':'application/json', cookie}, body:JSON.stringify({runId:start.run.id, revision:0, requestId:'vercel-redis-move-1', action:'skip-answer'}) });
+   if (s2.status !== 200) throw new Error('move status ' + s2.status + ' ' + await s2.text());
+   const moved = await s2.json();
+   if (moved.run.phase !== 'decision' || moved.run.revision !== 1) throw new Error('unexpected state');
+  } finally {
+   server.closeAllConnections();
+   await new Promise(r => server.close(r));
+  }
+ `;
+ try{
+  await execFileAsync(process.execPath,['--input-type=module','-e',script],{
+   env:{...process.env,VERCEL:'1',SUPABASE_URL:'http://127.0.0.1:1',SUPABASE_PUBLISHABLE_KEY:'sb_pub',SUPABASE_SECRET_KEY:'sb_sec',UPSTASH_REDIS_REST_URL:redisUrl,UPSTASH_REDIS_REST_TOKEN:'tok'}
+  });
+ }finally{redisServer.closeAllConnections();await new Promise(resolve=>redisServer.close(resolve));}
 });

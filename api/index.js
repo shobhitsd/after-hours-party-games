@@ -38,11 +38,18 @@ export async function fetchHandler(request) {
     req.socket = { remoteAddress: req.headers['x-forwarded-for']?.split(',')[0].trim() || 'serverless' };
 
     let status = 200, headers = {}, chunks = [];
+    const headerBag = new Map();
     const res = {
       headersSent: false,
+      setHeader(name, value) {
+        headerBag.set(String(name).toLowerCase(), value);
+      },
+      getHeader(name) {
+        return headerBag.get(String(name).toLowerCase());
+      },
       writeHead(code, values) {
         status = code;
-        headers = values || {};
+        headers = { ...Object.fromEntries(headerBag), ...(values || {}) };
         this.headersSent = true;
       },
       write(data) {
