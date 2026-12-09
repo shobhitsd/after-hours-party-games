@@ -25,5 +25,5 @@ await writeFile(path.join(output,'config.json'),JSON.stringify({version:3,routes
  {src:'/updraft/?',dest:'/hidden-depths.html'},
  {src:'/api/(.*)',dest:'/api/index?__route=$1'},
  {handle:'filesystem'}
-]},null,2));
+],...(projectConfig.crons?.length?{crons:projectConfig.crons}:{})},null,2));
 console.log('Vercel artifact built: static homepage/assets + one Node 24 API function (raw request bodies).');
