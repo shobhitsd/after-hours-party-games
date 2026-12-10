@@ -30,11 +30,5 @@
     }
   ],
   "framework": null,
-  "buildCommand": "npm run build",
-  "crons": [
-    {
-      "path": "/api/plans",
-      "schedule": "0 9 * * *"
-    }
-  ]
+  "buildCommand": "npm run build"
 }
